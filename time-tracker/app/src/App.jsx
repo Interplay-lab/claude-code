@@ -228,36 +228,68 @@ function useApp(device, user, ctx) {
     toastTimer.current = setTimeout(() => setToast(null), 2200);
   };
 
-  // Live mode: load this person's real entries (and resume a running timer).
-  useEffect(() => {
+  const busy = useRef(false); // true while a Start/Stop save is in flight
+
+  // Pull this person's entries and the server's view of the running timer.
+  // `first` = initial load (also resets the form); later calls are quiet re-syncs.
+  const syncFromDb = async (first) => {
     if (!live || !staffId) return;
-    let active = true;
-    setEntries([]); setDescription(""); setTags([]);
-    (async () => {
-      try {
-        const [list, run] = await Promise.all([listMyEntries(staffId), getRunning(staffId)]);
-        if (!active) return;
-        setEntries(list.filter((e) => e.status !== "running"));
-        if (run) {
+    try {
+      const [list, run] = await Promise.all([listMyEntries(staffId), getRunning(staffId)]);
+      if (busy.current) return; // a Start/Stop is mid-save; don't fight it
+      setEntries(list.filter((e) => e.status !== "running"));
+      if (run) {
+        if (first || runningId.current !== run.id) {
           runningId.current = run.id;
           setStartTs(run.startTs);
           setDescription(run.description);
           setTags(run.tags);
-          setRunning(true);
         }
-      } catch { /* leave empty on error */ }
-    })();
-    return () => { active = false; };
+        setRunning(true);
+      } else if (runningId.current) {
+        // the timer was stopped elsewhere (or never saved): clear the stale one
+        runningId.current = null;
+        setRunning(false);
+      }
+    } catch {
+      if (first) showToast("Couldn't load your entries — pull to refresh");
+    }
+  };
+
+  // Live mode: load on sign-in, and re-sync whenever the app comes back to the
+  // foreground (phone unlocked, tab reopened) — that's when sessions go stale.
+  useEffect(() => {
+    if (!live || !staffId) return;
+    setEntries([]); setDescription(""); setTags([]);
+    syncFromDb(true);
+    const onVisible = () => { if (document.visibilityState === "visible") syncFromDb(false); };
+    const onShow = (e) => { if (e.persisted) syncFromDb(false); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", onShow);
+    window.addEventListener("online", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onShow);
+      window.removeEventListener("online", onVisible);
+    };
   }, [live, staffId]);
 
   const toggleTimer = async () => {
+    if (busy.current) return; // ignore double-taps while saving
     if (running) {
       if (live) {
+        busy.current = true;
         try {
           const saved = await stopTimer(runningId.current);
           runningId.current = null;
           setEntries((p) => [saved, ...p]);
-        } catch { /* ignore */ }
+        } catch {
+          // Don't pretend it worked: keep the timer running so she can retry.
+          busy.current = false;
+          showToast("Couldn't stop the timer — check your connection and tap Stop again");
+          return;
+        }
+        busy.current = false;
       } else {
         const startHM = new Date(startTs).toTimeString().slice(0, 5);
         const dur = Math.max(1, Math.round(elapsed / 60));
@@ -271,11 +303,17 @@ function useApp(device, user, ctx) {
       showToast("Timer stopped · entry added");
     } else {
       if (live) {
+        busy.current = true;
         try {
           const r = await startTimer(staffId, { description, tags });
           runningId.current = r.id;
           setStartTs(r.startTs);
-        } catch { /* ignore */ }
+        } catch {
+          busy.current = false;
+          showToast("Couldn't start the timer — check your connection and try again");
+          return;
+        }
+        busy.current = false;
       } else {
         setStartTs(Date.now());
       }
@@ -390,6 +428,7 @@ export default function App() {
   // Live mode: real Google session + approved-email gate.
   const [session, setSession] = useState(null);
   const [staff, setStaff] = useState(null);
+  const staffRef = useRef(null);
   const [phase, setPhase] = useState(isLive ? "loading" : "ready"); // loading | ready | blocked
 
   // Who's signed in — from the staff row in live mode; demo persona otherwise.
@@ -413,9 +452,17 @@ export default function App() {
     const resolve = async (s) => {
       if (!active) return;
       setSession(s);
-      if (!s?.user?.email) { setStaff(null); setPhase("ready"); return; }
-      const st = await getStaffByEmail(s.user.email).catch(() => null);
+      if (!s?.user?.email) { staffRef.current = null; setStaff(null); setPhase("ready"); return; }
+      let st;
+      try { st = await getStaffByEmail(s.user.email); }
+      catch {
+        // Network hiccup (e.g. phone just woke up): keep whoever is signed in
+        // rather than flashing the "not approved" screen or switching to demo mode.
+        if (staffRef.current) return;
+        st = null;
+      }
       if (!active) return;
+      staffRef.current = st;
       setStaff(st);
       setPhase(st ? "ready" : "blocked");
     };

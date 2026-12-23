@@ -60,27 +60,48 @@ export async function listMyEntries(staffId) {
   return (data || []).map(toUi);
 }
 
+/* Run a Supabase call; if it fails (usually an expired login after the phone
+   slept), refresh the session once and try again before giving up. */
+async function withSessionRetry(fn) {
+  try { return await fn(); }
+  catch (first) {
+    try {
+      const { error } = await supabase.auth.refreshSession();
+      if (error) throw first;
+    } catch { throw first; }
+    return await fn();
+  }
+}
+
+/* Newest open timer. Several can exist if an earlier Stop never saved, so this
+   takes the most recent one instead of failing (the old .maybeSingle() errored
+   on 2+ rows and the running timer silently disappeared). Errors are thrown. */
 export async function getRunning(staffId) {
-  const { data } = await supabase
+  const { data, error } = await withSessionRetry(() => supabase
     .from("time_entries").select("*")
-    .eq("staff_id", staffId).is("stop_at", null).maybeSingle();
-  return data ? toUi(data) : null;
+    .eq("staff_id", staffId).is("stop_at", null).is("deleted_at", null)
+    .order("start_at", { ascending: false }).limit(1)
+    .then((r) => { if (r.error) throw r.error; return r; }));
+  if (error) throw error;
+  return data && data.length ? toUi(data[0]) : null;
 }
 
 export async function startTimer(staffId, { description, tags }) {
-  const { data, error } = await supabase
+  const { data } = await withSessionRetry(() => supabase
     .from("time_entries")
     .insert({ staff_id: staffId, description, tags, start_at: new Date().toISOString() })
-    .select().single();
-  if (error) throw error;
+    .select().single()
+    .then((r) => { if (r.error) throw r.error; return r; }));
   return toUi(data);
 }
 
 export async function stopTimer(id) {
-  const { data, error } = await supabase
+  // .single() errors when zero rows matched (e.g. login expired), so a failed
+  // Stop can no longer look like a successful one.
+  const { data } = await withSessionRetry(() => supabase
     .from("time_entries").update({ stop_at: new Date().toISOString() })
-    .eq("id", id).select().single();
-  if (error) throw error;
+    .eq("id", id).select().single()
+    .then((r) => { if (r.error) throw r.error; return r; }));
   return toUi(data);
 }
 
